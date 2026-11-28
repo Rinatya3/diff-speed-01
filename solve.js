@@ -17,6 +17,16 @@
 // compare, and the search runs on Int32Array furthest-point rows with the full row history kept
 // for an exact backtrack (the same furthest points, the same tie-break, the same first finishing
 // diagonal), instead of one heap path object per diagonal step.
+//
+// v2 adds a band prune on top of the same recurrence. Let D be the middle's edit distance and
+// UB any upper bound on it (here: na + nb - 2L for a common subsequence of length L found from
+// unique-line anchors plus greedy matching between them). A diagonal k at level d with
+// d + |k - kEnd| > UB cannot lie on the final path (the path has D <= UB edits and each edit
+// moves k by one), and every furthest point the final path's backtrack reads depends only on
+// non-pruned predecessors, so skipping those diagonals (treating them as unreachable) leaves
+// every furthest point on the path, every tie-break, and the whole script unchanged. With
+// UB close to D the band holds about UB^2/4 diagonal steps instead of D^2/2. If the band
+// search ever fails to finish by UB (it cannot when UB is a true bound), the full search runs.
 
 const FORMAT = 'makefun-diff/1';
 const CONTEXT = 3;
@@ -150,6 +160,253 @@ function editRuns(A, B) {
   return runs;
 }
 
+/**
+ * An upper bound on the edit distance of A into B: na + nb - 2L for a common subsequence of
+ * length L. The subsequence: lines occurring exactly once in each text, chained by a longest
+ * increasing subsequence of their positions (the anchors), with a greedy in-order matching of
+ * equal lines (lookahead 64) between consecutive anchors. Any common subsequence gives a valid
+ * script of that length, so the result bounds the true distance from above.
+ */
+function upperBound(A, B, nIds) {
+  const na = A.length;
+  const nb = B.length;
+  const cntA = new Int32Array(nIds);
+  const cntB = new Int32Array(nIds);
+  const posB = new Int32Array(nIds).fill(-1);
+  for (let i = 0; i < na; i++) cntA[A[i]]++;
+  for (let i = 0; i < nb; i++) {
+    cntB[B[i]]++;
+    posB[B[i]] = i;
+  }
+  const pa = [];
+  const pb = [];
+  for (let i = 0; i < na; i++) {
+    const id = A[i];
+    if (cntA[id] === 1 && cntB[id] === 1) {
+      pa.push(i);
+      pb.push(posB[id]);
+    }
+  }
+  // Longest increasing subsequence of pb (strict), with parent pointers.
+  const tails = [];
+  const tailIdx = [];
+  const parent = new Int32Array(pa.length).fill(-1);
+  for (let idx = 0; idx < pa.length; idx++) {
+    const x = pb[idx];
+    let lo = 0;
+    let hi = tails.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (tails[mid] < x) lo = mid + 1;
+      else hi = mid;
+    }
+    if (lo > 0) parent[idx] = tailIdx[lo - 1];
+    tails[lo] = x;
+    tailIdx[lo] = idx;
+  }
+  const anchors = [];
+  if (tailIdx.length > 0) {
+    let cur = tailIdx[tailIdx.length - 1];
+    while (cur !== -1) {
+      anchors.push(cur);
+      cur = parent[cur];
+    }
+    anchors.reverse();
+  }
+  let L = anchors.length;
+  let prevA = -1;
+  let prevB = -1;
+  const W = 64;
+  // Greedy common subsequence of A[a0..a1) and B[b0..b1): match equal lines in order,
+  // skipping ahead up to W lines on either side to find the next match.
+  const seg = (a0, a1, b0, b1) => {
+    let i = a0;
+    let j = b0;
+    let c = 0;
+    while (i < a1 && j < b1) {
+      if (A[i] === B[j]) {
+        c++;
+        i++;
+        j++;
+        continue;
+      }
+      let di = 0;
+      let dj = 0;
+      const iMax = Math.min(a1, i + W + 1);
+      for (let t = i + 1; t < iMax; t++) {
+        if (A[t] === B[j]) {
+          di = t - i;
+          break;
+        }
+      }
+      const jMax = Math.min(b1, j + W + 1);
+      for (let t = j + 1; t < jMax; t++) {
+        if (A[i] === B[t]) {
+          dj = t - j;
+          break;
+        }
+      }
+      if (di && (!dj || di <= dj)) i += di;
+      else if (dj) j += dj;
+      else if (a1 - i > b1 - j) i++;
+      else j++;
+    }
+    return c;
+  };
+  for (const ai of anchors) {
+    const x = pa[ai];
+    const y = pb[ai];
+    L += seg(prevA + 1, x, prevB + 1, y);
+    prevA = x;
+    prevB = y;
+  }
+  L += seg(prevA + 1, na, prevB + 1, nb);
+  return na + nb - 2 * L;
+}
+
+/**
+ * editRuns with the band prune (see the header): only diagonals k with d + |k - kEnd| <= UB are
+ * computed; pruned predecessors read as unreachable. Rows are stored contiguously in one buffer
+ * (rowOff[d], rowKLo[d] locate row d's first diagonal). Returns the runs, or null when the
+ * finish was not reached by d = UB (UB was not a true bound; the caller runs the full search).
+ */
+function editRunsBand(A, B, UB) {
+  const na = A.length;
+  const nb = B.length;
+  const naM1 = na - 1;
+  const nbM1 = nb - 1;
+  const kEnd = na - nb;
+  const UNREACH = -2;
+  let cap = Math.max(1024, ((UB + 2) * (UB + 2)) >> 2);
+  let buf = new Int32Array(cap);
+  const rowOff = [];
+  const rowKLo = [];
+  let used = 0;
+  const ensure = (extra) => {
+    if (used + extra > cap) {
+      let ncap = cap * 2;
+      while (used + extra > ncap) ncap *= 2;
+      const grown = new Int32Array(ncap);
+      grown.set(buf.subarray(0, used));
+      buf = grown;
+      cap = ncap;
+    }
+  };
+  // d = 0, diagonal 0: the snake from before both first lines.
+  let x = -1;
+  let y = -1;
+  const lim0 = Math.min(naM1, nbM1);
+  while (x < lim0 && A[x + 1] === B[y + 1]) {
+    x++;
+    y++;
+  }
+  ensure(1);
+  rowOff.push(used);
+  rowKLo.push(0);
+  buf[used++] = x;
+  let endD = -1;
+  let endK = 0;
+  if (x >= naM1 && y >= nbM1) {
+    endD = 0;
+  } else {
+    outer: for (let d = 1; d <= UB; d++) {
+      let kLo = Math.max(-d, kEnd - (UB - d));
+      let kHi = Math.min(d, kEnd + (UB - d));
+      if ((kLo + d) & 1) kLo++;
+      if ((kHi + d) & 1) kHi--;
+      const w = ((kHi - kLo) >> 1) + 1;
+      if (w <= 0) return null;
+      ensure(w);
+      const off = used;
+      used += w;
+      rowOff.push(off);
+      rowKLo.push(kLo);
+      const prevOff = rowOff[d - 1];
+      const prevKLo = rowKLo[d - 1];
+      const prevW = off - prevOff;
+      // Index in the previous row of diagonal k - 1 for this row's first diagonal; both
+      // predecessor indices step by one per diagonal, and the deletion source carries over.
+      let delIdx = (kLo - 1 - prevKLo) >> 1;
+      let removeX = delIdx >= 0 && delIdx < prevW ? buf[prevOff + delIdx] : UNREACH;
+      for (let j = 0, k = kLo; j < w; j++, k += 2) {
+        const addIdx = delIdx + 1;
+        const addX = addIdx >= 0 && addIdx < prevW ? buf[prevOff + addIdx] : UNREACH;
+        const canRemove = removeX !== UNREACH && removeX < naM1;
+        const canAdd = addX !== UNREACH && addX - k < nb;
+        if (!canRemove && !canAdd) {
+          buf[off + j] = UNREACH;
+          removeX = addX;
+          delIdx++;
+          continue;
+        }
+        // make.fun's tie-break: the candidate further into the old text, the deletion on a tie.
+        const byDeletion = canRemove ? removeX + 1 : -2;
+        const byInsertion = canAdd ? addX : -2;
+        let cx = byDeletion >= byInsertion ? removeX + 1 : addX;
+        let cy = cx - k;
+        const lim = Math.min(naM1, nbM1 + k);
+        while (cx < lim && A[cx + 1] === B[cy + 1]) {
+          cx++;
+          cy++;
+        }
+        buf[off + j] = cx;
+        removeX = addX;
+        delIdx++;
+        if (k === kEnd && cx === naM1) {
+          endD = d;
+          endK = k;
+          break outer;
+        }
+      }
+    }
+    if (endD === -1) return null;
+  }
+
+  // Backtrack the same choices from the finishing point (see editRuns).
+  const rev = [];
+  let d = endD;
+  let k = endK;
+  let cx = buf[rowOff[d] + ((k - rowKLo[d]) >> 1)];
+  while (d > 0) {
+    const prevOff = rowOff[d - 1];
+    const prevKLo = rowKLo[d - 1];
+    const prevW = rowOff[d] - prevOff;
+    const delIdx = (k - 1 - prevKLo) >> 1;
+    const addIdx = delIdx + 1;
+    const removeX = delIdx >= 0 && delIdx < prevW ? buf[prevOff + delIdx] : UNREACH;
+    const addX = addIdx >= 0 && addIdx < prevW ? buf[prevOff + addIdx] : UNREACH;
+    const canRemove = removeX !== UNREACH && removeX < naM1;
+    const canAdd = addX !== UNREACH && addX - k < nb;
+    const byDeletion = canRemove ? removeX + 1 : -2;
+    const byInsertion = canAdd ? addX : -2;
+    if (byDeletion >= byInsertion) {
+      const snake = cx - (removeX + 1);
+      if (snake > 0) rev.push(KEEP, snake);
+      rev.push(DELETE, 1);
+      cx = removeX;
+      k -= 1;
+    } else {
+      const snake = cx - addX;
+      if (snake > 0) rev.push(KEEP, snake);
+      rev.push(INSERT, 1);
+      cx = addX;
+      k += 1;
+    }
+    d--;
+  }
+  if (cx + 1 > 0) rev.push(KEEP, cx + 1);
+
+  const runs = [];
+  for (let i = rev.length - 2; i >= 0; i -= 2) {
+    const kind = rev[i];
+    const count = rev[i + 1];
+    const last = runs[runs.length - 1];
+    if (last !== undefined && last.kind === kind) last.count += count;
+    else runs.push({ kind, count });
+  }
+  return runs;
+}
+
 /** make.fun's own patch of input.old into input.new (the header). */
 export function run(input) {
   if (input === null || typeof input !== 'object' || typeof input.old !== 'string' || typeof input.new !== 'string') {
@@ -184,9 +441,19 @@ export function run(input) {
   while (prefix < n && prefix < m && A[prefix] === B[prefix]) prefix++;
   let suffix = 0;
   while (suffix < n - prefix && suffix < m - prefix && A[n - 1 - suffix] === B[m - 1 - suffix]) suffix++;
+  const midA = A.slice(prefix, n - suffix);
+  const midB = B.slice(prefix, m - suffix);
+  // The band search when the middle is large enough to repay the bound's cost; the full
+  // search otherwise, and whenever the band search reports the bound was not a bound.
+  let midRuns = null;
+  if (midA.length > 0 && midB.length > 0 && midA.length + midB.length >= 256) {
+    const UB = upperBound(midA, midB, ids.size);
+    if (UB < midA.length + midB.length) midRuns = editRunsBand(midA, midB, UB);
+  }
+  if (midRuns === null) midRuns = editRuns(midA, midB);
   const runs = [];
   if (prefix > 0) runs.push({ kind: KEEP, count: prefix });
-  for (const r of editRuns(A.slice(prefix, n - suffix), B.slice(prefix, m - suffix))) runs.push(r);
+  for (const r of midRuns) runs.push(r);
   if (suffix > 0) runs.push({ kind: KEEP, count: suffix });
 
   // The change runs: each a stretch of deletions and insertions between two kept lines, at old line o and new line p.
